@@ -82,7 +82,7 @@ switching while networks are active; the change lands on the next
 ```bash
 ufw allow in on virbr0 from 192.168.122.0/24 to any port 53 proto udp
 ufw allow in on virbr0 from 192.168.122.0/24 to any port 53 proto tcp
-ufw allow in on virbr0 to any port 67 proto udp
+ufw allow in on virbr0 from 0.0.0.0/0 to any port 67 proto udp
 ufw route allow in on virbr0 from 192.168.122.0/24
 ```
 
@@ -242,13 +242,17 @@ which rule is missing.
 sudo ./ufw-libvirt.sh --remove
 ```
 
-Deletes exactly the four rules it added, with the same subnet and bridge arguments
-you applied them with. Pass the same `--subnet`/`--bridge` you used, or it won't
-match.
+Deletes only matching rules recorded in the root-owned state directory
+(/var/lib/ufw-libvirt) when UFW reported adding them. It leaves pre-existing
+rules and rules from older versions untouched. Pass the same subnet and bridge
+as during apply. A failed deletion returns a non-zero status and keeps the entry.
 
-This removes the *scoped* rules. If you also have broad rules left over from an
-earlier attempt, see
-[Migrating from the broad version of this fix](#migrating-from-the-broad-version-of-this-fix).
+If you delete and re-create a rule outside the script, UFW does not tell this
+script that the same rule now belongs to you. Review such rules manually
+rather than using --remove. If apply is interrupted after UFW adds a rule but
+before recording it, the rule is deliberately not removed automatically.
+
+For broad rules from an earlier attempt, see the migration instructions above.
 
 ## Options
 
@@ -258,7 +262,7 @@ earlier attempt, see
 --network NAME   libvirt network to cross-check against, default "default"
 --dry-run        print the ufw commands without running them
 --status         show whether the rules are loaded, and recent blocks
---remove         delete the rules this script adds
+--remove         delete only rules recorded as added by this script
 -h, --help       help
 ```
 
@@ -272,7 +276,7 @@ Re-running is safe: ufw skips rules that already exist.
 
 ## Requirements
 
-`ufw`, `bash` 4+, and root for anything but `--dry-run`. `virsh` is optional and used
+`ufw`, `bash` 4+, and flock (util-linux), and root for anything but `--dry-run`. `virsh` is optional and used
 only for the sanity check. Tested against ufw 0.36.x on Arch; the logic is
 distribution-independent, though `/etc/default/ufw` and `ufw.service` paths vary a
 little between distros.

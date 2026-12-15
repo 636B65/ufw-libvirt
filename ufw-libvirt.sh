@@ -41,7 +41,7 @@ Options:
   --network NAME   libvirt network to cross-check against, default "default"
   --dry-run        print the ufw commands without running them
   --status         show whether the rules are loaded, and recent blocks
-  --remove         delete the rules this script adds
+  --remove         delete only rules recorded as added by this script
   -h, --help       this text
 EOF
 }
@@ -68,9 +68,9 @@ valid_cidr() {
     local cidr=$1 ip prefix o
     [[ $cidr =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/[0-9]{1,2}$ ]] || return 1
     ip=${cidr%/*}; prefix=${cidr#*/}
-    (( prefix >= 0 && prefix <= 32 )) || return 1
+    (( 10#$prefix <= 32 )) || return 1
     local IFS=.
-    for o in $ip; do (( o >= 0 && o <= 255 )) || return 1; done
+    for o in $ip; do (( 10#$o <= 255 )) || return 1; done
     return 0
 }
 
@@ -99,7 +99,7 @@ fi
 SPECS=(
     "allow in on $LIBVIRT_BRIDGE from $LIBVIRT_SUBNET to any port 53 proto udp"
     "allow in on $LIBVIRT_BRIDGE from $LIBVIRT_SUBNET to any port 53 proto tcp"
-    "allow in on $LIBVIRT_BRIDGE to any port 67 proto udp"
+    "allow in on $LIBVIRT_BRIDGE from 0.0.0.0/0 to any port 67 proto udp"
     "route allow in on $LIBVIRT_BRIDGE from $LIBVIRT_SUBNET"
 )
 
@@ -121,6 +121,21 @@ run_spec() {  # "$1" = full command line as a string
     "${words[@]}"
 }
 
+# Track only rules that UFW says were added, not pre-existing rules. Keep
+# an ownership marker per rule so a partial run can still undo its own changes.
+state_dir=/var/lib/ufw-libvirt
+lock_state() {
+    install -d -m 0700 -- "$state_dir"
+    exec 9>"$state_dir/lock"
+    flock -x 9
+}
+
+rule_marker() {
+    local digest
+    digest=$(printf '%s' "$1" | sha256sum)
+    printf '%s/%s\n' "$state_dir" "${digest%% *}"
+}
+
 # --- sanity check against what libvirt actually has ------------------------
 mask2prefix() {
     local p=0 o a b c d
@@ -133,7 +148,7 @@ mask2prefix() {
 
 cross_check() {
     command -v virsh >/dev/null || return 0
-    local xml bridge addr netmask prefix i1 i2 i3 i4 m1 m2 m3 m4 detected
+    local xml bridge addr netmask prefix i1 i2 i3 i4 mask ip net detected
     xml=$(virsh -c qemu:///system net-dumpxml "$LIBVIRT_NETWORK" 2>/dev/null) || return 0
     [[ -n $xml ]] || return 0
 
@@ -147,11 +162,13 @@ cross_check() {
 
     if [[ -n $addr ]]; then
         if [[ -z $prefix && -n $netmask ]]; then prefix=$(mask2prefix "$netmask"); fi
-        if [[ -n $prefix ]]; then
+        if valid_cidr "$addr/$prefix"; then
             IFS=. read -r i1 i2 i3 i4 <<<"$addr"
-            if [[ -n $netmask ]]; then IFS=. read -r m1 m2 m3 m4 <<<"$netmask"
-            else m1=255 m2=255 m3=255 m4=0; fi
-            detected=$(printf '%d.%d.%d.%d/%s' $((i1 & m1)) $((i2 & m2)) $((i3 & m3)) $((i4 & m4)) "$prefix")
+            prefix=$((10#$prefix))
+            mask=$((prefix == 0 ? 0 : (0xffffffff << (32 - prefix)) & 0xffffffff))
+            ip=$(((10#$i1 << 24) | (10#$i2 << 16) | (10#$i3 << 8) | 10#$i4))
+            net=$((ip & mask))
+            detected=$(printf '%d.%d.%d.%d/%s' "$((net >> 24))" "$(((net >> 16) & 255))" "$(((net >> 8) & 255))" "$((net & 255))" "$prefix")
             [[ $detected != "$LIBVIRT_SUBNET" ]] &&
                 warn "libvirt network '$LIBVIRT_NETWORK' is $detected, but --subnet is $LIBVIRT_SUBNET"
         fi
@@ -180,19 +197,24 @@ dry-run)
     msg "Would apply, for bridge $LIBVIRT_BRIDGE / subnet $LIBVIRT_SUBNET:"
     for s in "${SPECS[@]}"; do msg "    $(add_cmd "$s")"; done
     msg
-    msg "Undo would be:"
+    msg "Undo would run the following only for rules recorded as added:"
     for s in "${SPECS[@]}"; do msg "    $(del_cmd "$s")"; done
     ;;
 
 apply)
+    lock_state
     cross_check
     msg "Applying ufw rules for $LIBVIRT_BRIDGE ($LIBVIRT_SUBNET):"
     for s in "${SPECS[@]}"; do
         cmd=$(add_cmd "$s")
-        if out=$(run_spec "$cmd" 2>&1); then
+        if out=$(LC_ALL=C run_spec "$cmd" 2>&1); then
             case "$out" in
                 *"Skipping adding existing rule"*) ok "already present: $cmd" ;;
-                *) ok "$cmd" ;;
+                "Rule added"|"Rules updated")
+                    marker=$(rule_marker "$s")
+                    : >"$marker"
+                    ok "$cmd" ;;
+                *) warn "UFW did not confirm a new rule; not recording ownership: $cmd ($out)" ;;
             esac
         else
             printf '%s\n' "$out" >&2
@@ -216,14 +238,27 @@ apply)
     ;;
 
 remove)
-    msg "Removing ufw rules for $LIBVIRT_BRIDGE ($LIBVIRT_SUBNET):"
+    lock_state
+    msg "Removing recorded ufw rules for $LIBVIRT_BRIDGE ($LIBVIRT_SUBNET):"
+    failed=0
     for s in "${SPECS[@]}"; do
+        marker=$(rule_marker "$s")
+        if [[ ! -f $marker ]]; then
+            msg "    not recorded as added; leaving untouched: $(add_cmd "$s")"
+            continue
+        fi
         cmd=$(del_cmd "$s")
-        if out=$(run_spec "$cmd" 2>&1); then ok "$cmd"
-        else warn "not removed (probably absent): $cmd"; fi
+        if out=$(LC_ALL=C run_spec "$cmd" 2>&1); then
+            case "$out" in
+                "Rule deleted"|"Rules updated") rm -- "$marker"; ok "$cmd" ;;
+                *) warn "removal not confirmed: $cmd ($out)"; failed=1 ;;
+            esac
+        else
+            warn "failed to remove: $cmd ($out)"
+            failed=1
+        fi
     done
-    msg
-    msg "Guest DNS/DHCP/egress will break again unless something else allows it."
+    (( failed == 0 )) || die "one or more recorded rules could not be removed"
     ;;
 
 status)
