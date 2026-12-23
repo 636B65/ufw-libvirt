@@ -180,7 +180,7 @@ docker_check() {
     command -v docker >/dev/null || return 0
     systemctl is-active --quiet docker 2>/dev/null || return 0
     if command -v iptables >/dev/null &&
-       ! iptables -S DOCKER-USER 2>/dev/null | grep -q 'ufw-user-forward'; then
+       [[ $(iptables -S DOCKER-USER 2>/dev/null) != *ufw-user-forward* ]]; then
         warn "Docker is running and its DOCKER-USER chain does not jump to ufw-user-forward."
         warn "Docker's own FORWARD drop can block guest traffic regardless of these rules."
         warn "See the 'Docker' section of README.md."
@@ -188,7 +188,9 @@ docker_check() {
     return 0
 }
 
-ufw_active() { ufw status 2>/dev/null | head -1 | grep -q 'Status: active'; }
+# No pipe: with pipefail, a ufw that writes on after "grep -q" has its answer
+# would count as inactive. ufw also translates its output.
+ufw_active() { [[ $(LC_ALL=C ufw status 2>/dev/null) == "Status: active"* ]]; }
 
 # --- modes -----------------------------------------------------------------
 case $MODE in
@@ -251,6 +253,7 @@ remove)
         if out=$(LC_ALL=C run_spec "$cmd" 2>&1); then
             case "$out" in
                 "Rule deleted"|"Rules updated") rm -- "$marker"; ok "$cmd" ;;
+                *"Could not delete non-existent rule"*) rm -- "$marker"; ok "already gone: $cmd" ;;
                 *) warn "removal not confirmed: $cmd ($out)"; failed=1 ;;
             esac
         else

@@ -56,3 +56,19 @@ echo "<network><bridge name='virbr0'/><ip address='10.24.12.1' prefix='16'/></ne
             self.assertFalse(any("port 53 proto udp" in line for line in deletes))
             self.assertEqual(len(deletes), 3)
             self.assertEqual(len(list((tmp / "state").iterdir())), 2)  # lock + failed rule
+
+            # Rules that were deleted by hand must not block --remove forever.
+            command.write_text("""#!/bin/bash
+case "$*" in
+  status*) echo "Status: active"; for i in {1..20000}; do echo "rule $i"; done;;
+  *delete*) echo "Could not delete non-existent rule";;
+  *) echo "Rule added";;
+esac
+""")
+            subprocess.run([*entrypoint, "--remove"], env=env, check=True, capture_output=True, text=True)
+            self.assertEqual([p.name for p in (tmp / "state").iterdir()], ["lock"])
+
+            # A long rule list must not make an active firewall look inactive.
+            apply = subprocess.run(entrypoint, env=env, check=True, capture_output=True, text=True)
+            self.assertIn("Rules are live", apply.stdout)
+            self.assertNotIn("INACTIVE", apply.stderr)
