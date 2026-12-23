@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check shell scripts
+        run: |
+          for script in ufw-libvirt.sh; do
+            bash -n "$script"
+            shellcheck "$script"
+          done
+      - name: Run tests with simulated host commands
+        run: python3 -B -m unittest discover -s tests -v
+      - name: Reject tracked Python bytecode
+        run: |
+          if git ls-files | grep -E '(^|/)__pycache__/|[.]py[cod]$'; then
+            exit 1
+          fi
